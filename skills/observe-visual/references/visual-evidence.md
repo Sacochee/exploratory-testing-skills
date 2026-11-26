@@ -15,12 +15,16 @@ What the main probes catch:
 - `nearMissEdges`: sibling boxes on the same surface whose edges miss each other by 1 to 32 pixels, such as two fields in a row with different heights;
 - `unevenFill`: a grid or flex item whose visible box stops short of its track while a sibling fills its own, such as a control sized to its content next to a full-width field;
 - `clippedContent`, `overlappingText`, `horizontalOverflow`: content cut off, covered, or pushing the page sideways;
+- `coveredControls`: buttons and links whose centre sits under another element at the current scroll position, with the fixed or sticky layer that covers them;
+- `lowContrast`: text below the WCAG AA minimum (4.5:1, or 3:1 for large text), computed from the text colour, inherited opacity, and the translucent backgrounds behind it; text over an image, a gradient, or the browser's own dark canvas is listed under `unknownBackground`, to judge from a screenshot. `visualProbes.contrastRatio(foreground, background)` checks two CSS colours by hand;
 - `offScaleSpacing`: margins, paddings, and gaps outside the spacing scale;
 - `styleVariants`: instances of one component that render differently.
 
-Probe results are candidates, not findings. `nearMissEdges` also reports boxes offset by design and overlapping layers; `clippedContent` also reports intended scroll regions; `offScaleSpacing` uses a default 4-pixel-based scale unless the project's scale is supplied. Use the oracle and the screenshot to decide which candidates matter.
+Probe results are candidates, not findings. `nearMissEdges` also reports boxes offset by design and overlapping layers; `clippedContent` also reports intended scroll regions (marked `scrolls`); `coveredControls` reports content passing under a fixed bar mid-scroll, which matters only when the control stays covered at every scroll position; `offScaleSpacing` uses a default 4-pixel-based scale unless the project's scale is supplied. Screen-reader-only elements, identical stacked text layers, line boxes that merely touch, and status dots or small icons are skipped. Use the oracle and the screenshot to decide which candidates matter.
 
 Measure in a visible tab. A hidden or background tab can report a viewport 0 pixels wide; `settle()` warns when that happens.
+
+When the browser window cannot be made narrow enough, load the page in a same-origin iframe of the wanted size and call `visualProbes.installIn(iframe)` to measure inside it. Hosting the iframe on a static file of the same origin keeps the application's own code out of the outer page. The frame shares cookies and storage with the tab; record the fidelity gap (desktop browser, no touch, a classic scrollbar may narrow the layout).
 
 The probes only read the page. Injecting a third-party script such as axe-core for contrast checks adds code to the page under test; treat it as temporary instrumentation and follow the run's authorization for it.
 

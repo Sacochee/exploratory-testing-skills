@@ -4,8 +4,9 @@
 // globalThis.visualProbes and changes nothing on the page.
 // Every probe returns plain data; interpretation belongs to the explorer.
 
-(() => {
+(function installVisualProbes() {
   const BOX_TAGS = /^(IMG|SVG|INPUT|BUTTON|SELECT|TEXTAREA|PROGRESS|METER|CANVAS|VIDEO|HR|IFRAME)$/i;
+  const CONTROLS = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [tabindex]:not([tabindex="-1"])';
   const SPACING_PROPS = [
     'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
     'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
@@ -16,6 +17,12 @@
     'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'color',
     'backgroundColor', 'borderRadius', 'paddingTop', 'paddingLeft', 'height',
   ];
+  // Painted boxes smaller than this (status dots, small icons) do not count as a
+  // visible box an item could fill.
+  const MIN_FILL_BOX = 16;
+  // Text boxes must overlap by more than this share of the smaller box's height;
+  // below it, two line boxes merely touch.
+  const MIN_TEXT_OVERLAP = 0.4;
 
   const resolveRoot = (root) => {
     if (!root) return document.body;
@@ -27,8 +34,36 @@
     return root;
   };
 
-  const isRendered = (el) => {
-    if (!el.getClientRects().length) return false;
+  // A clip rectangle of at most 1 pixel, as Chrome serialises it: rect(top, right, bottom, left).
+  const clipsToNothing = (clip) => {
+    const values = (clip.match(/rect\(([^)]*)\)/) || [])[1];
+    if (!values) return false;
+    const [top, right, bottom, left] = values.split(/[\s,]+/).map(parseFloat);
+    return Math.abs(right - left) <= 1 && Math.abs(bottom - top) <= 1;
+  };
+
+  // Screen-reader-only content: a 1-pixel box or a clip that hides everything.
+  const isVisuallyHidden = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 1 && r.height <= 1) return true;
+    const s = getComputedStyle(el);
+    return clipsToNothing(s.clip) || /inset\((50|100)%/.test(s.clipPath);
+  };
+
+  // Hidden by itself or by an ancestor. The cache makes a whole-page pass linear:
+  // querySelectorAll returns parents before their children.
+  const hiddenUpTree = (el, cache) => {
+    if (!el || el === document.documentElement) return false;
+    if (cache.has(el)) return cache.get(el);
+    const hidden = isVisuallyHidden(el) || hiddenUpTree(el.parentElement, cache);
+    cache.set(el, hidden);
+    return hidden;
+  };
+
+  const isRendered = (el, cache = new Map()) => {
+    if (!el.getClientRects().length || hiddenUpTree(el, cache)) return false;
+    // checkVisibility also sees opacity 0 and visibility hidden on ancestors.
+    if (el.checkVisibility) return el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const style = getComputedStyle(el);
     return style.visibility !== 'hidden' && style.opacity !== '0';
   };
@@ -49,7 +84,8 @@
   const describe = (el) => {
     const id = el.id ? `#${el.id}` : '';
     const cls = el.classList && el.classList.length ? `.${[...el.classList].slice(0, 2).join('.')}` : '';
-    const text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+    // value can be a number (li, progress, meter), so coerce before trimming.
+    const text = String(el.innerText || el.value || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
     return `${el.tagName.toLowerCase()}${id}${cls}${text ? ` "${text.slice(0, 40)}"` : ''}`;
   };
 
@@ -58,8 +94,11 @@
     return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom) };
   };
 
-  const elementsIn = (root, predicate) => [root, ...root.querySelectorAll('*')]
-    .filter((el) => isRendered(el) && predicate(el));
+  // Elements in shadow roots are not reached: querySelectorAll does not enter them.
+  const elementsIn = (root, predicate) => {
+    const cache = new Map();
+    return [root, ...root.querySelectorAll('*')].filter((el) => isRendered(el, cache) && predicate(el));
+  };
 
   const groupBy = (items, keyOf) => items.reduce((groups, item) => {
     const key = keyOf(item);
@@ -83,7 +122,7 @@
   // line up. Boxes nested in one another are not compared: their offset is padding.
   const nearMissEdges = (root, { min = 1, max = 32 } = {}) => {
     const boxes = elementsIn(resolveRoot(root), paintsBox).map((el) => ({ el, rect: rectOf(el) }));
-    const surfaces = Object.values(groupBy(boxes.map((box, index) => ({ ...box, index })), (box) => {
+    const surfaces = Object.values(groupBy(boxes, (box) => {
       const parent = visualParent(box.el);
       const parentIndex = boxes.findIndex((other) => other.el === parent);
       return parentIndex === -1 ? `outside:${describe(parent)}` : `box:${parentIndex}`;
@@ -99,17 +138,23 @@
       }))));
   };
 
+  const isLargeEnough = (el) => {
+    const r = el.getBoundingClientRect();
+    return r.width >= MIN_FILL_BOX && r.height >= MIN_FILL_BOX;
+  };
+
   const outermostPainted = (container) => {
-    const painted = elementsIn(container, paintsBox);
+    const painted = elementsIn(container, (el) => paintsBox(el) && isLargeEnough(el));
     return painted.filter((el) => !painted.some((other) => other !== el && other.contains(el)));
   };
 
   // Grid and flex items whose visible box leaves part of the item's width empty
   // while a sibling's visible box fills its own. Typical cause: a control sized
-  // to its content (fit-content, inline-flex) inside a stretched track.
+  // to its content (fit-content, inline-flex) inside a stretched track. Items
+  // whose only painted boxes are small (dots, icons) are text, not boxes, and are skipped.
   const unevenFill = (root, { tolerance = 2 } = {}) => elementsIn(resolveRoot(root), (el) => /grid|flex/.test(getComputedStyle(el).display))
     .flatMap((container) => {
-      const items = [...container.children].filter(isRendered).map((item) => {
+      const items = [...container.children].filter((child) => isRendered(child)).map((item) => {
         const painted = outermostPainted(item);
         if (!painted.length) return null;
         const box = item.getBoundingClientRect();
@@ -152,6 +197,7 @@
     });
 
   // Content cut off by its own box: overflow hidden or clip, ellipsis, or a scroll container.
+  // Screen-reader-only elements are excluded by isRendered.
   const clippedContent = (root) => elementsIn(resolveRoot(root), (el) => {
     const s = getComputedStyle(el);
     const clips = /hidden|clip|auto|scroll/.test(`${s.overflowX} ${s.overflowY}`) || s.textOverflow === 'ellipsis';
@@ -162,6 +208,7 @@
       element: describe(el),
       overflow: `${s.overflowX}/${s.overflowY}`,
       ellipsis: s.textOverflow === 'ellipsis',
+      scrolls: /auto|scroll/.test(`${s.overflowX} ${s.overflowY}`),
       hiddenWidth: el.scrollWidth - el.clientWidth,
       hiddenHeight: el.scrollHeight - el.clientHeight,
     };
@@ -184,22 +231,190 @@
     };
   };
 
-  // Pairs of text-bearing elements whose boxes overlap.
+  // The same text drawn twice in the same place: stacked layers for a fill or outline effect.
+  const isStackedLayer = (a, b) => a.text === b.text
+    && ['left', 'top', 'right', 'bottom'].every((side) => Math.abs(a.r[side] - b.r[side]) <= 2);
+
+  // Pairs of text-bearing elements whose boxes overlap. Stacked layers and line
+  // boxes that only touch are skipped.
   const overlappingText = (root) => {
-    const leaves = elementsIn(resolveRoot(root), hasOwnText).map((el) => ({ el, r: el.getBoundingClientRect() }));
+    const leaves = elementsIn(resolveRoot(root), hasOwnText)
+      .map((el) => ({ el, r: el.getBoundingClientRect(), text: (el.innerText ?? el.textContent ?? '').trim() }));
     return leaves.flatMap((a, i) => leaves.slice(i + 1)
-      .filter((b) => !a.el.contains(b.el) && !b.el.contains(a.el))
+      .filter((b) => !a.el.contains(b.el) && !b.el.contains(a.el) && !isStackedLayer(a, b))
       .map((b) => ({
         a, b,
         width: Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left),
         height: Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top),
       }))
-      .filter(({ width, height }) => width > 1 && height > 1)
+      .filter(({ a: first, b: second, width, height }) => width > 2
+        && height > Math.min(first.r.height, second.r.height) * MIN_TEXT_OVERLAP)
       .map(({ a: first, b: second, width, height }) => ({
         first: describe(first.el),
         second: describe(second.el),
         overlap: `${Math.round(width)}x${Math.round(height)}`,
       })));
+  };
+
+  // A point the user can reach: inside the viewport (without scrollbars) and
+  // inside every ancestor that clips its content.
+  const isReachable = (el, x, y) => {
+    const { clientWidth, clientHeight } = document.documentElement;
+    if (x < 0 || y < 0 || x >= clientWidth || y >= clientHeight) return false;
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (s.overflowX !== 'visible' || s.overflowY !== 'visible') {
+        const r = p.getBoundingClientRect();
+        if (x < r.left || x > r.right || y < r.top || y > r.bottom) return false;
+      }
+    }
+    return true;
+  };
+
+  // What lies on top at the centre of each line box of a control, when it is not the control.
+  const coverAt = (el) => [...el.getClientRects()]
+    .map((r) => ({ x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }))
+    .filter(({ x, y }) => isReachable(el, x, y))
+    .map(({ x, y }) => ({ x, y, hit: document.elementFromPoint(x, y) }));
+
+  // Controls covered by another element at the current scroll position: every
+  // reachable line box of the control has something else on top at its centre.
+  // Re-run after scrolling: fixed bars cover different content at each position.
+  // Known gaps: shadow DOM, and overlays drawn by an ancestor's pseudo-element.
+  const coveredControls = (root) => elementsIn(resolveRoot(root), (el) => el.matches(CONTROLS))
+    .map((el) => {
+      const points = coverAt(el);
+      const covered = points.filter(({ hit }) => hit && !el.contains(hit) && !hit.contains(el));
+      if (!points.length || covered.length < points.length) return null;
+      const { x, y, hit } = covered[0];
+      let layer = hit;
+      while (layer && !/fixed|sticky/.test(getComputedStyle(layer).position)) layer = layer.parentElement;
+      return {
+        control: describe(el),
+        coveredBy: describe(hit),
+        coveringLayer: layer ? `${getComputedStyle(layer).position} ${describe(layer)}` : 'in flow',
+        at: { x: Math.round(x), y: Math.round(y), scrollY: Math.round(scrollY) },
+      };
+    })
+    .filter(Boolean);
+
+  const alphaOf = (raw) => (raw === undefined ? 1 : parseFloat(raw) / (raw.endsWith('%') ? 100 : 1));
+
+  let colorCanvas = null;
+  // Any other CSS colour (oklch, lab, display-p3, hex, names) converted by
+  // painting one pixel. Alpha is rounded to 8 bits. Null when the browser rejects the value.
+  const parseByCanvas = (value) => {
+    colorCanvas = colorCanvas || document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    const ctx = colorCanvas;
+    const sentinel = '#010203';
+    ctx.fillStyle = sentinel;
+    ctx.fillStyle = value;
+    if (ctx.fillStyle === sentinel && !/^#010203$/i.test(value.trim())) return null;
+    ctx.clearRect(0, 0, 1, 1);
+    ctx.fillRect(0, 0, 1, 1);
+    const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+    return { r, g, b, a: a / 255 };
+  };
+
+  // CSS colours: rgb(), rgba() and color(srgb r g b / a) are read directly, anything else through a canvas.
+  const parseColor = (value) => {
+    const srgb = value.match(/color\(srgb\s+([\d.e-]+)\s+([\d.e-]+)\s+([\d.e-]+)(?:\s*\/\s*([\d.e-]+%?))?\)/);
+    if (srgb) return { r: srgb[1] * 255, g: srgb[2] * 255, b: srgb[3] * 255, a: alphaOf(srgb[4]) };
+    const rgb = value.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?\s*\)$/);
+    if (rgb) return { r: +rgb[1], g: +rgb[2], b: +rgb[3], a: alphaOf(rgb[4]) };
+    return parseByCanvas(value);
+  };
+
+  const blend = (top, bottom) => ({
+    r: top.r * top.a + bottom.r * (1 - top.a),
+    g: top.g * top.a + bottom.g * (1 - top.a),
+    b: top.b * top.a + bottom.b * (1 - top.a),
+    a: 1,
+  });
+
+  const luminance = ({ r, g, b }) => {
+    const channel = (c) => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
+  };
+
+  const contrastRatio = (fg, bg) => {
+    const [hi, lo] = [luminance(fg), luminance(bg)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+
+  // Background behind an element, composed from translucent ancestors.
+  // Returns no colour when an image or gradient sits behind the text, or when no
+  // opaque background exists under a dark colour scheme (the canvas colour is
+  // then the browser's): judge those from pixels.
+  // Approximation: an ancestor's opacity fades its text, not its background.
+  const effectiveBackground = (el) => {
+    const layers = [];
+    let current = el;
+    let opaque = false;
+    while (current && !opaque) {
+      const s = getComputedStyle(current);
+      if (s.backgroundImage !== 'none') return { color: null, behind: `image or gradient on ${describe(current)}` };
+      const color = parseColor(s.backgroundColor);
+      if (color && color.a > 0) {
+        layers.push(color);
+        opaque = color.a >= 1;
+      }
+      current = current.parentElement;
+    }
+    if (!opaque && /dark/.test(getComputedStyle(document.documentElement).colorScheme)) {
+      return { color: null, behind: 'browser canvas under a dark colour scheme' };
+    }
+    const base = { r: 255, g: 255, b: 255, a: 1 };
+    return { color: layers.reverse().reduce((under, layer) => blend(layer, under), base) };
+  };
+
+  const inheritedOpacity = (el) => {
+    let opacity = 1;
+    for (let current = el; current; current = current.parentElement) {
+      opacity *= parseFloat(getComputedStyle(current).opacity);
+    }
+    return opacity;
+  };
+
+  // Text below the WCAG AA contrast minimum: 4.5:1, or 3:1 for large text
+  // (24 px, or 18.66 px bold). Text over images or gradients is listed separately.
+  const lowContrast = (root, { normal = 4.5, large = 3 } = {}) => {
+    const results = elementsIn(resolveRoot(root), hasOwnText).map((el) => {
+      const s = getComputedStyle(el);
+      const fg = parseColor(s.color);
+      const opacity = inheritedOpacity(el);
+      if (!fg || opacity < 0.01) return null;
+      const background = effectiveBackground(el);
+      if (!background.color) return { kind: 'unknown', element: describe(el), behind: background.behind };
+      const text = blend({ ...fg, a: fg.a * opacity }, background.color);
+      const size = parseFloat(s.fontSize);
+      const isLarge = size >= 24 || (size >= 18.66 && parseInt(s.fontWeight, 10) >= 700);
+      const ratio = contrastRatio(text, background.color);
+      const required = isLarge ? large : normal;
+      return ratio < required ? {
+        kind: 'low',
+        element: describe(el),
+        ratio: Number(ratio.toFixed(2)),
+        required,
+        color: s.color,
+        fontSize: size,
+        fontWeight: s.fontWeight,
+      } : null;
+    }).filter(Boolean);
+    return {
+      low: results.filter((entry) => entry.kind === 'low'),
+      unknownBackground: results.filter((entry) => entry.kind === 'unknown'),
+    };
+  };
+
+  // Contrast between two CSS colours given as strings, for a manual check.
+  const contrastOf = (foreground, background) => {
+    const [fg, bg] = [foreground, background].map(parseColor);
+    if (!fg || !bg) throw new Error(`visualProbes.contrastRatio: cannot read "${fg ? background : foreground}" as a colour`);
+    return Number(contrastRatio(blend(fg, { ...bg, a: 1 }), { ...bg, a: 1 }).toFixed(2));
   };
 
   // Margins, paddings and gaps that fall outside a spacing scale.
@@ -215,7 +430,7 @@
 
   // Distinct renderings of elements that should look alike (same selector).
   const styleVariants = (selector, props = DEFAULT_STYLE_PROPS) => {
-    const els = [...document.querySelectorAll(selector)].filter(isRendered);
+    const els = [...document.querySelectorAll(selector)].filter((child) => isRendered(child));
     const variants = groupBy(els, (el) => {
       const s = getComputedStyle(el);
       return JSON.stringify(Object.fromEntries(props.map((prop) => [prop, s[prop]])));
@@ -262,10 +477,37 @@
       unevenFill: unevenFill(root, options.fill),
       clippedContent: clippedContent(root),
       overlappingText: overlappingText(root),
+      coveredControls: coveredControls(root),
+      lowContrast: lowContrast(root, options.contrast),
       horizontalOverflow: horizontalOverflow(),
       offScaleSpacing: offScaleSpacing(root, options.scale),
       layoutShifts: layoutShifts(),
     };
+  };
+
+  // Install the probes in a same-origin frame (an iframe element or its window),
+  // for example a narrow iframe used to see the page at phone width.
+  // The frame must be loaded, visible (settle waits for an animation frame), same-origin,
+  // and allow eval in its content security policy.
+  const installIn = (target) => {
+    const win = target.contentWindow || target;
+    let doc;
+    try {
+      doc = win.document;
+    } catch (error) {
+      throw new Error('visualProbes.installIn: the frame is cross-origin; evaluate the script inside it with the automation tool instead');
+    }
+    // Before its first navigation a frame holds a complete about:blank document.
+    const pending = target.src && !/^about:/.test(target.src) && doc.URL === 'about:blank';
+    if (pending || doc.readyState !== 'complete') {
+      throw new Error('visualProbes.installIn: the frame has not finished loading; wait for its load event');
+    }
+    try {
+      win.eval(`(${installVisualProbes.toString()})()`);
+    } catch (error) {
+      throw new Error(`visualProbes.installIn: eval failed in the frame (${error.name}); its content security policy may forbid eval, so evaluate the script inside it with the automation tool instead`);
+    }
+    return win.visualProbes;
   };
 
   globalThis.visualProbes = Object.freeze({
@@ -277,9 +519,13 @@
     clippedContent,
     horizontalOverflow,
     overlappingText,
+    coveredControls,
+    lowContrast,
+    contrastRatio: contrastOf,
     offScaleSpacing,
     styleVariants,
     layoutShifts,
+    installIn,
     describe,
   });
-})();
+}());
