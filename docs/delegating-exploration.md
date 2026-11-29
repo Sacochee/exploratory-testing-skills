@@ -59,7 +59,7 @@ The first trial found startup instructions, checked for an existing server, and 
 
 The corrective lesson is to separate startup, source changes, record persistence, and Git actions. Preserve the original trial evidence and report this as a delegation/execution limitation rather than a missing README or a product defect. A subsequent trial must establish runtime access before assessing the exploratory method's effectiveness.
 
-## Lessons from the Flashquizz visual trials
+## Lessons from the delegated visual trials
 
 Two delegated runs explored a signed-in web application for display problems, after a manual orientation by the calling agent. Each run took about 9 minutes of a 20-minute budget, 70 to 80 tool calls, and about 190,000 tokens. Together they reported nine new problems with measurements and cropped screenshots; every screenshot the caller checked showed the reported problem. The manual orientation over the same period found two.
 
