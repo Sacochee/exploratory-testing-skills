@@ -33,7 +33,7 @@ Si on les développe sur deux branches git, les deux partent de `feat/observe-vi
 
 ## Outils construits le 2026-11-27
 
-Six outils. Le mode d'emploi est dans `skills/observe-visual/references/visual-tools.md`.
+Six outils, chacun avec ses tests dans `tests/`. Le mode d'emploi est dans `skills/observe-visual/references/visual-tools.md`.
 
 | Outil | Fichier | Piste |
 |-------|---------|-------|
