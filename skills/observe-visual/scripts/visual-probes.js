@@ -13,6 +13,9 @@
     'rowGap', 'columnGap',
   ];
   const DEFAULT_SCALE = [0, 1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96];
+  // A spacing value counts as a token when it is this close (CSS pixels): browsers round
+  // computed lengths to a few decimals, but 7.6px next to an 8px token is off the scale.
+  const SCALE_TOLERANCE = 0.05;
   const DEFAULT_STYLE_PROPS = [
     'fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'color',
     'backgroundColor', 'borderRadius', 'paddingTop', 'paddingLeft', 'height',
@@ -42,26 +45,34 @@
     return Math.abs(right - left) <= 1 && Math.abs(bottom - top) <= 1;
   };
 
-  // Screen-reader-only content: a 1-pixel box or a clip that hides everything.
-  const isVisuallyHidden = (el) => {
+  const isTinyBox = (el) => {
     const r = el.getBoundingClientRect();
-    if (r.width <= 1 && r.height <= 1) return true;
-    const s = getComputedStyle(el);
-    return clipsToNothing(s.clip) || /inset\((50|100)%/.test(s.clipPath);
+    return r.width <= 1 && r.height <= 1;
   };
 
-  // Hidden by itself or by an ancestor. The cache makes a whole-page pass linear:
+  // Screen-reader-only content hides what it holds: a clip that hides everything, or a box of
+  // at most 1 pixel that clips its overflow. A zero-size box that lets its content overflow
+  // (a positioning anchor) and a display: contents wrapper (no box at all) hide nothing.
+  const hidesContent = (el) => {
+    const s = getComputedStyle(el);
+    if (s.display === 'contents') return false;
+    if (clipsToNothing(s.clip) || /inset\((50|100)%/.test(s.clipPath)) return true;
+    return (s.overflowX !== 'visible' || s.overflowY !== 'visible') && isTinyBox(el);
+  };
+
+  // Hidden by an element or one of its ancestors. The cache makes a whole-page pass linear:
   // querySelectorAll returns parents before their children.
   const hiddenUpTree = (el, cache) => {
     if (!el || el === document.documentElement) return false;
     if (cache.has(el)) return cache.get(el);
-    const hidden = isVisuallyHidden(el) || hiddenUpTree(el.parentElement, cache);
+    const hidden = hidesContent(el) || hiddenUpTree(el.parentElement, cache);
     cache.set(el, hidden);
     return hidden;
   };
 
+  // An element of at most 1 pixel is not seen, whatever its ancestors do.
   const isRendered = (el, cache = new Map()) => {
-    if (!el.getClientRects().length || hiddenUpTree(el, cache)) return false;
+    if (!el.getClientRects().length || isTinyBox(el) || hiddenUpTree(el, cache)) return false;
     // checkVisibility also sees opacity 0 and visibility hidden on ancestors.
     if (el.checkVisibility) return el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const style = getComputedStyle(el);
@@ -100,10 +111,17 @@
     return [root, ...root.querySelectorAll('*')].filter((el) => isRendered(el, cache) && predicate(el));
   };
 
-  const groupBy = (items, keyOf) => items.reduce((groups, item) => {
-    const key = keyOf(item);
-    return { ...groups, [key]: [...(groups[key] || []), item] };
-  }, {});
+  // Groups as [key, members] pairs in first-seen order. A Map built in one pass keeps this
+  // linear; copying an accumulator per item made it quadratic on large pages.
+  const groupBy = (items, keyOf) => {
+    const groups = new Map();
+    items.forEach((item) => {
+      const key = keyOf(item);
+      if (groups.has(key)) groups.get(key).push(item);
+      else groups.set(key, [item]);
+    });
+    return [...groups.entries()];
+  };
 
   // Nearest ancestor that paints a box: the surface an element visually sits on.
   const visualParent = (el) => {
@@ -122,11 +140,11 @@
   // line up. Boxes nested in one another are not compared: their offset is padding.
   const nearMissEdges = (root, { min = 1, max = 32 } = {}) => {
     const boxes = elementsIn(resolveRoot(root), paintsBox).map((el) => ({ el, rect: rectOf(el) }));
-    const surfaces = Object.values(groupBy(boxes, (box) => {
+    const indexOf = new Map(boxes.map((box, index) => [box.el, index]));
+    const surfaces = groupBy(boxes, (box) => {
       const parent = visualParent(box.el);
-      const parentIndex = boxes.findIndex((other) => other.el === parent);
-      return parentIndex === -1 ? `outside:${describe(parent)}` : `box:${parentIndex}`;
-    }));
+      return indexOf.has(parent) ? `box:${indexOf.get(parent)}` : `outside:${describe(parent)}`;
+    }).map(([, members]) => members);
     return surfaces.flatMap((siblings) => pairs(siblings).flatMap(([a, b]) => ['left', 'right', 'top', 'bottom']
       .map((side) => ({ side, gap: Math.abs(a.rect[side] - b.rect[side]) }))
       .filter(({ gap }) => gap >= min && gap <= max)
@@ -214,15 +232,31 @@
     };
   });
 
-  // Boxes that extend past the viewport sideways, and whether the page scrolls horizontally.
+  // Inside an ancestor that clips or scrolls sideways: whatever sticks out of it is not seen
+  // past the page edge. The page itself (html, body) is not such an ancestor.
+  const insideSidewaysClip = (el, cache) => {
+    const parent = el.parentElement;
+    if (!parent || parent === document.body || parent === document.documentElement) return false;
+    if (!cache.has(parent)) {
+      cache.set(parent, /hidden|clip|auto|scroll/.test(getComputedStyle(parent).overflowX) || insideSidewaysClip(parent, cache));
+    }
+    return cache.get(parent);
+  };
+
+  // Boxes that extend past the page edges sideways, and whether the page scrolls horizontally.
+  // left and right are document coordinates, so a page scrolled sideways gives the same offenders.
   const horizontalOverflow = () => {
     const viewport = document.documentElement.clientWidth;
     if (!viewport) return { measurable: false, reason: 'viewport width is 0; the page is probably in a hidden or background tab' };
-    const offenders = elementsIn(document.body, () => true)
-      .map((el) => ({ el, rect: rectOf(el) }))
-      .filter(({ rect }) => rect.right > viewport + 1 || rect.left < -1)
+    const clipCache = new Map();
+    const offenders = elementsIn(document.body, (el) => !insideSidewaysClip(el, clipCache))
+      .map((el) => {
+        const r = rectOf(el);
+        return { el, left: r.left + Math.round(scrollX), right: r.right + Math.round(scrollX) };
+      })
+      .filter(({ left, right }) => right > viewport + 1 || left < -1)
       .filter(({ el }, _, all) => !all.some((other) => other.el !== el && other.el.contains(el)))
-      .map(({ el, rect }) => ({ element: describe(el), left: rect.left, right: rect.right }));
+      .map(({ el, left, right }) => ({ element: describe(el), left, right }));
     return {
       viewportWidth: viewport,
       pageScrollWidth: document.documentElement.scrollWidth,
@@ -424,7 +458,7 @@
       return SPACING_PROPS
         .map((prop) => ({ prop, value: parseFloat(s[prop]) }))
         .filter(({ value }) => Number.isFinite(value) && value !== 0)
-        .filter(({ value }) => !scale.includes(Math.abs(Math.round(value))))
+        .filter(({ value }) => !scale.some((token) => Math.abs(Math.abs(value) - token) < SCALE_TOLERANCE))
         .map(({ prop, value }) => ({ element: describe(el), prop, px: value }));
     });
 
@@ -435,7 +469,7 @@
       const s = getComputedStyle(el);
       return JSON.stringify(Object.fromEntries(props.map((prop) => [prop, s[prop]])));
     });
-    return Object.entries(variants).map(([key, members]) => ({
+    return variants.map(([key, members]) => ({
       style: JSON.parse(key),
       count: members.length,
       examples: members.slice(0, 3).map(describe),
