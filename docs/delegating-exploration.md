@@ -78,3 +78,8 @@ What to adjust next time:
 - **Ask for coverage, not only a ceiling.** Both runs stopped at about half the budget with charters left. A timebox caps the run; it does not ask the explorer to use the time. Name the remaining charters and ask the explorer to continue until the deadline or until they are covered.
 - **Use one clock.** The browser clock and the shell clock differed by about a minute, which made log times approximate. Record times from a single source.
 - **Plan for the cost.** About 190,000 tokens per 9-minute run is acceptable for a few focused runs, not for a sweep of every screen at every width.
+
+What the trials changed in the skills:
+
+- **Tools.** The harness the explorer built by hand and a width sweep that runs outside the model are now scripts in observe-visual, with `serve-tools.py` to load them into the page. See its [visual tools](../skills/observe-visual/references/visual-tools.md) reference. Name the ones the run needs in the prompt, and authorize the harness explicitly.
+- **Cost.** A sweep of 29 widths takes a few seconds of browser time and returns a summary of about 3,000 characters, so widths no longer cost a session each. Screens and states still do.
